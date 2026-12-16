@@ -121,7 +121,12 @@ def compute(obj, parts, load):
     done = obj.__dict__.setdefault('_done', set())
     for part in parts:
         if part not in done:
-            getattr(obj, f'compute_{part}')(load_exists=load)
+            if part == 'dims' and load and not obj.dims_map.check_exist():
+                # MNIST RTNet's PCA results (DimsMap) are not in the Zenodo archive:
+                # compute and save them here (~20 s; seeded, so reproducible).
+                getattr(obj, f'compute_{part}')(load_exists=False)
+            else:
+                getattr(obj, f'compute_{part}')(load_exists=load)
             done.add(part)
 
 
@@ -146,7 +151,7 @@ def run_main(args, path):
     plotting.plot_raw_matrix_colorbar(path)
     for expt in ['mnist', 'ecoset10']:
         print(f'\n===== {expt} =====')
-        data = standard_maps(expt, ['corr', 'rank', 'top', 'pred'], load)
+        data = standard_maps(expt, ['corr', 'rank', 'top', 'pred', 'dims'], load)
         for obj in data:
             # subject/instance response arrays used by the raincloud and raw-matrix plots
             obj.dims_map._convert_data_array()
@@ -168,6 +173,8 @@ def run_main(args, path):
         plotting.plot_within_metric_prediction_diff(raw_pred, expt, path)        # Fig 4c, Supp Fig 10a
         plotting.plot_top_identifiability(data, expt, path)         # Fig 4d, Supp Fig 11a
         plotting.plot_top_identifiability_raw(data, expt, path)     # Supp Fig 7/11b
+        plotting.plot_across_metric_prediction(data, expt, path)    # across-metric prediction
+        plotting.plot_pca_summary(data, expt, path, annotate_shuffle=True)  # PCA analyses
 
 
 # ---------------------------------------------------------------------------
