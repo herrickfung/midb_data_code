@@ -70,23 +70,27 @@ def manage_path():
 
 
 def download_and_extract_data(current_path):
-    OSF_DATA_URL = "https://files.osf.io/v1/resources/n6m7b/providers/osfstorage/69741b25a94a8b2b80bb82dc"
-    tar_path = current_path / 'midb_data.tar.gz'
+    """ Download and extract the MNIST data and standard MNIST results from
+    Zenodo if not extracted yet. noisy_alexnet.csv is not in the Zenodo archives. """
+    ZENODO_URL = 'https://zenodo.org/records/23768325/files'
+    archives = {
+        'midb_data': 'dataset/mnist/standard/human.csv',
+        'midb_results_standard_mnist': 'IndiMap_results/standard/mnist_alexnet/CorrMap_results.npz',
+    }
+    for name, check_file in archives.items():
+        if (current_path / check_file).exists():
+            continue
+        tar_path = current_path / f'{name}.tar.gz'
+        print(f"Downloading {name} from Zenodo, please wait ...")
+        with requests.get(f'{ZENODO_URL}/{tar_path.name}?download=1', stream=True) as response:
+            response.raise_for_status()
+            with open(tar_path, 'wb') as f:
+                for chunk in response.iter_content(chunk_size=1 << 20):
+                    f.write(chunk)
 
-    data_path_for_check = [current_path / 'dataset', current_path / 'IndiMap_results']
-    if all(p.exists() for p in data_path_for_check):
-        return
-
-    print("Downloading data from OSF, please wait ...")
-    response = requests.get(OSF_DATA_URL, stream=True)
-    with open(tar_path, 'wb') as f:
-        for chunk in response.iter_content(chunk_size=8192):
-            f.write(chunk)
-
-    with tarfile.open(tar_path, 'r:gz') as tar:
-        tar.extractall(path=current_path)
-
-    tar_path.unlink()
+        with tarfile.open(tar_path, 'r:gz') as tar:
+            tar.extractall(path=current_path)
+        tar_path.unlink()
 
 
 def init_map(variant: str = 'standard'):

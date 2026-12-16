@@ -17,24 +17,34 @@ def manage_path():
     return current_path, graph_path
 
 
-def download_and_extract_data(current_path):
-    OSF_DATA_URL = "https://files.osf.io/v1/resources/n6m7b/providers/osfstorage/69741b25a94a8b2b80bb82dc"
-    tar_path = current_path / 'midb_data.tar.gz'
+# Zenodo record hosting the data archives (<name>.tar.gz)
+ZENODO_URL = 'https://zenodo.org/records/23768325/files'
 
-    data_path_for_check = [current_path / 'dataset', current_path / 'IndiMap_results']
-    if all([p.exists() for p in data_path_for_check]):
-        return
+# archive name -> a file whose presence means the archive is already extracted
+DATA_ARCHIVES = {
+    'midb_data': 'dataset/mnist/standard/human.csv',
+    'midb_results_standard_mnist': 'IndiMap_results/standard/mnist_rtnet/CorrMap_results.npz',
+    'midb_results_standard_ecoset10': 'IndiMap_results/standard/ecoset10_rtnet/CorrMap_results.npz',
+}
 
-    print("Downloading data from OSF, please wait ...")
-    response = requests.get(OSF_DATA_URL, stream=True)
-    with open(tar_path, 'wb') as f:
-        for chunk in response.iter_content(chunk_size=8192):
-            f.write(chunk)
 
-    with tarfile.open(tar_path, 'r:gz') as tar:
-        tar.extractall(path=current_path)
+def download_and_extract_data(current_path, archives=tuple(DATA_ARCHIVES)):
+    """ Download and extract the Zenodo archives that are not extracted yet. """
+    for name in archives:
+        if (current_path / DATA_ARCHIVES[name]).exists():
+            continue
+        tar_path = current_path / f'{name}.tar.gz'
+        print(f"Downloading {name} from Zenodo, please wait ...")
+        with requests.get(f'{ZENODO_URL}/{tar_path.name}?download=1', stream=True) as response:
+            response.raise_for_status()
+            with open(tar_path, 'wb') as f:
+                for chunk in response.iter_content(chunk_size=1 << 20):
+                    f.write(chunk)
 
-    tar_path.unlink()
+        print(f"Extracting {name} ...")
+        with tarfile.open(tar_path, 'r:gz') as tar:
+            tar.extractall(path=current_path)
+        tar_path.unlink()
 
 
 def init_map(variant = 'standard'):
@@ -53,6 +63,10 @@ def compute(all_maps, variant='standard', load=False):
     """ Compute/load all results """
     for obj in all_maps:
         # obj.dims_map._convert_data_array()
+        if load and not obj.dims_map.check_exist():
+            # MNIST RTNet's PCA results (DimsMap) are not in the Zenodo archive:
+            # compute and save them here (~20 s; seeded, so reproducible).
+            obj.compute_dims(load_exists=False)
         obj.compute_all(load_exists=load)
 
 
