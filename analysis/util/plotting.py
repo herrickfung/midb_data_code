@@ -2551,6 +2551,167 @@ def plot_within_metric_prediction_diff(data, name, path):
         _save_pdf(path / f'pred_wn_var_diff_{name}.pdf')
 
 
+_PRED_METRIC_TITLES = {'acc': 'Accuracy', 'conf': 'Confidence', 'rt': 'RT'}
+# Columns grouped by the predicted metric: (predictor, predicted).
+_ACROSS_PRED_PAIRS = [('conf', 'acc'), ('rt', 'acc'),
+                      ('acc', 'conf'), ('rt', 'conf'),
+                      ('acc', 'rt'), ('conf', 'rt')]
+
+
+def _across_pred_per_subject(obj, source, method):
+    """ Across-metric prediction of one IndiMap object as {pair: per-human r}.
+    r is Fisher-z averaged over the 1000 image splits. """
+    res = obj.get_pred_results(source, method, False)
+    z = np.nanmean(np.arctanh(res.mat), axis=0)  # (pairs, humans)
+    return {tuple(pair): np.tanh(z[i]) for i, pair in enumerate(res.metric)}, int(np.isnan(res.mat).sum())
+
+
+def plot_across_metric_prediction(data, name, path):
+    """
+    Across-metric prediction, one figure per dataset; counterpart of the
+    within-metric figure (Fig 4c + Supp Fig 6/10b). Each human's metric B on
+    the test-half images is predicted from the others' metric A (humans: other
+    humans; ANNs: instances), unweighted (avg) or weighted by the metric-A
+    CorrMap (corr). 3 x 2 grid: rows = predicted metric (Acc, Conf, RT),
+    columns = its two predictors. Pairs with RT are sign-flipped (-r) so higher =
+    better prediction everywhere. Each panel: r(weighted) - r(unweighted) per
+    human (box); stars below = one-sample t vs 0 on the Fisher-z difference;
+    brackets = paired t, human vs each ANN (as Fig 4c).
+    """
+    model_label = ['Human', 'RTNet', 'AlexNet', 'ResNet18']
+    colors = _COLORS
+    n_maps = len(data) + 1
+    n_pairs = len(_ACROSS_PRED_PAIRS)
+    n_subjs = data[0].get_pred_results('subj', 'avg', False).mat.shape[-1]
+    methods = ['avg', 'corr']
+
+    # raw[meth, map, pair, subj] in r units (NaN = pair not available for this ANN)
+    raw = np.full((len(methods), n_maps, n_pairs, n_subjs), np.nan)
+    lines = [f'Across-metric prediction - {name}',
+             'r per human = tanh(mean over 1000 image splits of arctanh r); pairs with RT sign-flipped (-r).', '']
+    for i, method in enumerate(methods):
+        for map_idx in range(n_maps):
+            obj, source = (data[0], 'subj') if map_idx == 0 else (data[map_idx - 1], 'inst')
+            per_pair, n_nan = _across_pred_per_subject(obj, source, method)
+            if n_nan:
+                lines.append(f'WARNING: {n_nan} NaN r values in {model_label[map_idx]} {method}')
+            for p, pair in enumerate(_ACROSS_PRED_PAIRS):
+                if pair in per_pair:
+                    sign = -1 if 'rt' in pair else 1
+                    raw[i, map_idx, p] = sign * per_pair[pair]
+    diff = raw[1] - raw[0]                                   # (map, pair, subj)
+    z_diff = np.arctanh(raw[1]) - np.arctanh(raw[0])
+
+    # 3 x 2 grid: row = predicted metric (acc, conf, rt), column = its two predictors.
+    # Sized to the paper's within-metric figure (Prediction_Figure_Template.pdf, panel a):
+    # axes 1.30 in wide, xlim (-0.8, 3.2), box width 0.6, lw 2.5; shorter than its 2.5 in. Margins/gaps in inches.
+    from matplotlib.ticker import MaxNLocator, FuncFormatter
+    ax_w, ax_h = 1.00, 1.70
+    # Drawn values only (boxes, brackets, limits) are scaled by 10^pow, tagged "x10^-pow"; stats stay in r units.
+    scale_pow = {'ecoset10': 3}.get(name, 0)
+    # same width for both datasets (room for MNIST's wider tick labels like "-0.025") so they line up
+    left, wgap, right = 1.00, 0.60, 0.25
+    top, bottom, hgap = 0.45 if scale_pow else 0.35, 0.75, 1.20 if scale_pow else 1.10
+    tick_fmt = FuncFormatter(lambda v, _: '0' if abs(v) < 1e-9 else f'{v:g}'.replace('-', '−'))
+    fig_w = left + 2 * ax_w + wgap + right
+    fig_h = top + 3 * ax_h + 2 * hgap + bottom
+    fig, axs = plt.subplots(3, 2, figsize=(fig_w, fig_h))
+    fig.subplots_adjust(left=left / fig_w, right=1 - right / fig_w, top=1 - top / fig_h, bottom=bottom / fig_h,
+                        wspace=wgap / ax_w, hspace=hgap / ax_h)
+    x_max = 0.8 * (n_maps - 1)
+    for p, (met_a, met_b) in enumerate(_ACROSS_PRED_PAIRS):
+        flipped = 'rt' in (met_a, met_b)  # RT pairs are plotted as -r (see above); not labelled in the figure
+        title = f'{_PRED_METRIC_TITLES[met_a]} → {_PRED_METRIC_TITLES[met_b]}'
+        maps = [m for m in range(n_maps) if not np.isnan(raw[0, m, p]).all()]
+        x0 = (x_max - 0.8 * (len(maps) - 1)) / 2  # Human + RTNet panels: centre the two boxes
+        xs = [x0 + k * 0.8 for k in range(len(maps))]
+        lines.append(f'== {title} (predictor -> predicted){" [sign-flipped]" if flipped else ""}')
+
+        ax = axs[p // 2, p % 2]
+        box_low = []
+        for x, m in zip(xs, maps):
+            # narrower/thinner than the template's 0.6 / 2.5 pt: on these shorter axes those looked too wide
+            box = ax.boxplot(diff[m, p] * 10 ** scale_pow, positions=[x], widths=0.45, patch_artist=True, showfliers=False)
+            _style_boxplot(box, colors(m), linewidth=2.0)
+            box_low.append(min(w.get_ydata().min() for w in box['whiskers']))
+            whisker_high = max(w.get_ydata().max() for w in box['whiskers']) if x == xs[0] else \
+                max(whisker_high, *[w.get_ydata().max() for w in box['whiskers']])
+        y_rng = whisker_high - min(box_low)
+        star_txts = []
+        for x, m, low in zip(xs, maps, box_low):  # stars under each box's own lower whisker (as the template)
+            t_stat, p_val = stats.ttest_1samp(z_diff[m, p], 0)
+            lines.append(f'  {model_label[m]:9s} r_u = {np.mean(raw[0, m, p]):.4f}, r_w = {np.mean(raw[1, m, p]):.4f}, '
+                         f'diff = {np.mean(diff[m, p]):.5f}; vs 0: t({n_subjs - 1}) = {t_stat:.3f}, p = {_format_pval_print(p_val)}')
+            anno, alpha = _stars_for_pval(p_val)
+            star_txts.append(ax.annotate(anno, (x, low), textcoords='offset points', xytext=(0, -4), ha='center',
+                                         va='top', size=11 if anno != 'n.s.' else 9, alpha=alpha, fontweight='bold'))
+        brackets = []
+        for k, m in enumerate(maps[1:], start=1):
+            t_stat, p_val = stats.ttest_rel(stat_func.r2z(diff[0, p], 'pearson'), stat_func.r2z(diff[m, p], 'pearson'))
+            lines.append(f'  Human vs {model_label[m]}: paired t({n_subjs - 1}) = {t_stat:.3f}, p = {_format_pval_print(p_val)}')
+            # p-value centred on the panel (not the bracket), nudged 4 pt right so it clears the y-axis spine
+            alpha = 1 if p_val < 0.05 else 0.5
+            line, = ax.plot([xs[0], xs[k]], [0, 0], color='black', lw=1.5, alpha=alpha)
+            txt = ax.annotate(_format_pval(p_val), (x_max / 2, 0), textcoords='offset points', xytext=(4, 4),
+                              ha='center', size=8.5, style='italic', alpha=alpha)
+            brackets.append((line, txt))
+        ax.axhline(0, color='black', lw=1, ls='dotted', alpha=0.8)
+        ax.set_title(title, fontsize=11, fontweight='bold', pad=15 if scale_pow else 8)
+        ax.set_xlim(-0.8, x_max + 0.8)
+        ax.set_xticks(xs, [model_label[m] for m in maps], rotation=45, ha='right', rotation_mode='anchor',
+                      fontsize=10, fontweight='bold')
+        for lab, m in zip(ax.get_xticklabels(), maps):
+            lab.set_color(colors(m))
+        ax.tick_params(axis='y', labelsize=11)
+        ax.yaxis.set_major_locator(MaxNLocator(nbins=3, steps=[1, 2, 5, 10], min_n_ticks=3))
+        ax.yaxis.set_major_formatter(tick_fmt)
+        ax.tick_params(axis='x', length=0)
+        for side in ('top', 'right', 'bottom'):
+            ax.spines[side].set_visible(False)
+        if p % 2 == 0:
+            ax.set_ylabel('r(weighted) −\nr(unweighted)', fontsize=12, fontweight='bold')
+        # Brackets stacked at a fixed step in points (p-value text height + small pad), first one just above
+        # the highest whisker; y-limits end at the top p-value. Data-per-point depends on the final
+        # y-limits, so iterate to a fixed point.
+        for _ in range(4):
+            lo, hi = ax.get_ylim()
+            per_pt = (hi - lo) / (ax_h * 72)
+            for k, (line, txt) in enumerate(brackets):
+                y_br = whisker_high + per_pt * (4 + 14 * k)  # 14 pt = 4 gap + 8.5 pt text + gap
+                line.set_ydata([y_br, y_br])
+                txt.xy = (txt.xy[0], y_br)
+            ax.set_ylim(min(box_low), brackets[-1][0].get_ydata()[0] if brackets else whisker_high)
+            # neighbouring star labels wider than the box spacing: drop a colliding one below its neighbour
+            fig.canvas.draw()
+            for prev, cur in zip(star_txts, star_txts[1:]):
+                cur.xyann = (0, -4)
+                fig.canvas.draw()
+                bb_prev, bb_cur = prev.get_window_extent(), cur.get_window_extent()
+                if bb_prev.overlaps(bb_cur):
+                    cur.xyann = (0, -4 - (bb_cur.y1 - bb_prev.y0) * 72 / fig.dpi - 1)
+            _fit_lim_to_text(ax, axis='y', pad=0)
+        # 3-4 y ticks (multiples of the step, so 0 is one) within the final limits; prefer 1/2/5 steps,
+        # then 2.5/4/3 (MaxNLocator alone can't always hit 3-4 ticks in these short ranges); else 2 ticks
+        lo, hi = ax.get_ylim()
+        mag = 10 ** np.floor(np.log10(hi - lo))
+        cands = [np.arange(np.ceil(lo / st - 1e-9), np.floor(hi / st + 1e-9) + 1) * st
+                 for mult in (1, 2, 5, 2.5, 4, 3) for st in (mult * mag, mult * mag / 10)]
+        ticks = next((t for t in cands if 3 <= len(t) <= 4), None)
+        if ticks is None:
+            ticks = next((t for t in cands if len(t) == 2), None)
+        if ticks is not None:
+            ax.set_yticks(np.round(ticks, 12))
+            ax.set_ylim(lo, hi)
+        if scale_pow:  # offset-style tag above the top of the y-axis, below the title (after the
+            # y-limit fitting, which would otherwise stretch the axis to include it)
+            ax.annotate(f'×10^-{scale_pow}', (0, 1), xycoords='axes fraction', textcoords='offset points',
+                        xytext=(0, 3), ha='center', va='bottom', fontsize=9)
+
+    _save_pdf(path / f'pred_across_metric_{name}.pdf')
+    (path / f'pred_across_metric_{name}_stats.txt').write_text('\n'.join(lines) + '\n')
+    print('\n'.join(lines))
+
+
 def plot_within_subject_consistency_in_human(expt, path):
     from util import dataset
     if expt == 'mnist':
