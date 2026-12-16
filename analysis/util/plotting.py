@@ -1971,6 +1971,413 @@ def plot_pca_total_variance_comparison(data, name, path):
         plt.close()
 
 
+# CMU Sans Serif's bold face is 'Bold Extended': request the stretch too, or matplotlib
+# falls back to the regular face.
+_BOLD = dict(fontweight='bold', fontstretch='expanded')
+
+
+# --- in-panel line labels: candidate boxes are tested in display (px) coordinates against
+# the lines (sampled as points) and other boxes, and the best non-overlapping set is kept
+_LABEL_KW = dict(**_BOLD, linespacing=1.1, multialignment='center')
+
+
+def _line_points(ax, x, y, step=0.5):
+    """ Display-space points every `step` px along the data polyline (x, y). """
+    pts = ax.transData.transform(np.column_stack([x, y]).astype(float))
+    out = [pts[:1]]
+    for a, b in zip(pts[:-1], pts[1:]):
+        n = max(int(np.ceil(np.hypot(*(b - a)) / step)), 1)
+        out.append(a + np.linspace(0, 1, n + 1)[1:, None] * (b - a))
+    return np.vstack(out)
+
+
+def _boxes_overlap(a, b, pad=0):
+    return a[0] - pad < b[2] and b[0] - pad < a[2] and a[1] - pad < b[3] and b[1] - pad < a[3]
+
+
+def _text_size(fig, s, fontsize):
+    """ (width, height) in px of a label drawn with _LABEL_KW. """
+    t = fig.text(0, 0, s, fontsize=fontsize, **_LABEL_KW)
+    bb = t.get_window_extent(fig.canvas.get_renderer())
+    t.remove()
+    return bb.width, bb.height
+
+
+
+def _pick_labels(cands, overlap):
+    """
+    cands: per label, (score, shape, payload) candidates sorted by score (best first), already
+    clear of the static obstacles; overlap(a, b): whether two shapes collide. Greedy in every
+    label order; returns the set of mutually non-overlapping picks with the highest total
+    score, or None if no order fits all labels.
+    """
+    from itertools import permutations
+    best = None
+    for order in permutations(range(len(cands))):
+        picked = {}
+        for k in order:
+            hit = next((c for c in cands[k]
+                        if not any(overlap(c[1], p[1]) for p in picked.values())), None)
+            if hit is None:
+                break
+            picked[k] = hit
+        else:
+            total = sum(p[0] for p in picked.values())
+            if best is None or total > best[0]:
+                best = (total, picked)
+    return None if best is None else [best[1][k] for k in range(len(cands))]
+
+
+def _rect_local(rect, pts):
+    """ Points (display px) in the frame of a rotated rect (centre, angle in rad, w, h). """
+    (cx, cy), th, _, _ = rect
+    d = pts - (cx, cy)
+    return d @ np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]])
+
+
+def _rect_dist(rect, pts):
+    """ Smallest distance (px) from a rotated rect to any point (inf if none). """
+    if not len(pts):
+        return np.inf
+    loc = _rect_local(rect, pts)
+    du = np.maximum(np.abs(loc[:, 0]) - rect[2] / 2, 0)
+    dv = np.maximum(np.abs(loc[:, 1]) - rect[3] / 2, 0)
+    return np.hypot(du, dv).min()
+
+
+def _rect_corners(rect):
+    (cx, cy), th, w, h = rect
+    u, n = np.array([np.cos(th), np.sin(th)]), np.array([-np.sin(th), np.cos(th)])
+    return np.array([(cx, cy) + su * w / 2 * u + sv * h / 2 * n for su in (-1, 1) for sv in (-1, 1)])
+
+
+def _rect_fill(rect, step=1.0):
+    """ Grid of points (display px, `step` apart) covering a rotated rect. """
+    (cx, cy), th, w, h = rect
+    u, v = np.meshgrid(np.linspace(-w / 2, w / 2, int(w / step) + 2),
+                       np.linspace(-h / 2, h / 2, int(h / step) + 2))
+    return np.column_stack([cx + u.ravel() * np.cos(th) - v.ravel() * np.sin(th),
+                            cy + u.ravel() * np.sin(th) + v.ravel() * np.cos(th)])
+
+
+def _label_curves_inside(ax, curves, avoid_pts, fontsize=7, lw=2.5, gap_pt=1.5):
+    """
+    Label each curve inside the axes, in its colour, next to its own line: the label is
+    rotated to the line's local slope and sits just above or below it, clear of every other
+    line, of `avoid_pts` (display px) and of the other labels (all tested in display px).
+    Fallback where other lines run too close to fit the label in between: the label sits just
+    outside that bundle of lines (penalised, so only used where no clear spot next to the own
+    line alone remains).
+    curves: (x, y, label variants, colour), x increasing. Among the clear spots, prefers the
+    ones farthest from other lines (up to 6 pt), then the right, then the first variant.
+    Returns the Text artists, or None if some label does not fit.
+    """
+    fig = ax.figure
+    fig.canvas.draw()
+    px = fig.dpi / 72
+    ab = ax.get_window_extent(fig.canvas.get_renderer())
+    pts = [_line_points(ax, x, y) for x, y, _, _ in curves]
+    line_pad, gap = (lw / 2 + gap_pt) * px, gap_pt * px
+    inner = (ab.x0 + px, ab.y0 + px, ab.x1 - px, ab.y1 - px)
+    cands = []
+    for k, (_, _, variants, _) in enumerate(curves):
+        own = pts[k]
+        other_lines = np.vstack([p for j, p in enumerate(pts) if j != k])
+        others = np.vstack([other_lines, avoid_pts])
+        y_at = lambda x: np.interp(x, own[:, 0], own[:, 1])
+        c = []
+        for v, (w, h) in enumerate(_text_size(fig, s, fontsize) for s in variants):
+            band = h + 2 * line_pad  # room a label needs between two lines
+            for cx in np.arange(own[0, 0], own[-1, 0], px):
+                th = np.arctan2(y_at(cx + w / 2) - y_at(cx - w / 2), w)
+                half = w / 2 * np.cos(th)  # chord over the label's projected span
+                th = np.arctan2(y_at(cx + half) - y_at(cx - half), 2 * half)
+                if cx - half < own[0, 0] or cx + half > own[-1, 0]:
+                    continue
+                base = (cx, y_at(cx))
+                loc = _rect_local((base, th, w, h), own)
+                near = loc[np.abs(loc[:, 0]) <= w / 2 + line_pad, 1]
+                loc = _rect_local((base, th, w, h), other_lines)
+                onear = loc[np.abs(loc[:, 0]) <= w / 2 + line_pad, 1]
+                normal = np.array([-np.sin(th), np.cos(th)])
+                for side in (1, -1):
+                    # own-line edge, and the edge of the bundle of other lines too close to it
+                    edge = near.max() if side > 0 else near.min()
+                    rel = side * (onear - edge)
+                    block = onear[(rel < band) & (side * (onear - (near.min() if side > 0 else near.max())) > 0)]
+                    bundle = max(edge, block.max()) if side > 0 and len(block) else \
+                        min(edge, block.min()) if len(block) else edge
+                    for e in {edge, bundle}:
+                        rect = (tuple(np.array(base) + (e + side * (line_pad + h / 2)) * normal), th, w, h)
+                        cr = _rect_corners(rect)
+                        if (cr[:, 0].min() < inner[0] or cr[:, 1].min() < inner[1]
+                                or cr[:, 0].max() > inner[2] or cr[:, 1].max() > inner[3]):
+                            continue
+                        d = _rect_dist(rect, others)
+                        if d < line_pad:
+                            continue
+                        xfrac = (cx - ab.x0) / ab.width
+                        penalty = 0 if e == edge else 20 * px + abs(e - edge)
+                        c.append((min(d, 6 * px) + 2 * px * xfrac - 0.5 * px * v - penalty, rect, v))
+        c.sort(key=lambda t: -t[0])
+        cands.append(c)
+
+    fill = {}
+
+    def overlap(a, b):
+        ca, cb = _rect_corners(a), _rect_corners(b)
+        if not _boxes_overlap((*ca.min(0), *ca.max(0)), (*cb.min(0), *cb.max(0)), gap):
+            return False
+        if id(b) not in fill:
+            fill[id(b)] = _rect_fill(b)
+        return _rect_dist(a, fill[id(b)]) < gap
+
+    picks = _pick_labels(cands, overlap)
+    if picks is None:
+        return None
+    inv = ax.transData.inverted()
+    return [ax.text(*inv.transform(rect[0]), variants[v], color=color, fontsize=fontsize,
+                    rotation=np.degrees(rect[1]), rotation_mode='anchor',
+                    ha='center', va='center', **_LABEL_KW)
+            for (_, rect, v), (_, _, variants, color) in zip(picks, curves)]
+
+
+def _pval_symbol(p_val):
+    """ Plain-text significance symbol: *** p < 0.001, ** p < 0.01, * p < 0.05, + p >= 0.05. """
+    if p_val < 0.001:
+        return '***'
+    if p_val < 0.01:
+        return '**'
+    if p_val < 0.05:
+        return '*'
+    return '+'
+
+
+def plot_pca_summary(data, name, path, annotate_shuffle=False):
+    """
+    Split-half PCA summary, one figure per condition: cumulative explained variance
+    across the 10 components (top) and total explained variance (bottom), for held-out
+    humans, each ANN and image-shuffled humans. Lines follow
+    plot_pca_cumulative_evidence_lineplot.
+    Bottom, per ANN: a short horizontal tick marks the mean total explained variance over
+    the 1000 instance half-split resamples and a vertical line spans its 2.5th-97.5th
+    percentiles. Held-out human is a single fixed split, drawn as a full-width red line.
+    Shuffled human (1000 image-order shuffles) is a full-width grey line at the mean with a
+    grey band over the 2.5th-97.5th percentiles. Top-row lines are labelled inside the axes, rotated
+    along their own line; the bottom row has no line labels (added by hand later).
+    Significance symbols (two-sided resampling p-values, also printed):
+    *** p < 0.001, ** p < 0.01, * p < 0.05, + p >= 0.05.
+    Red symbols: ANN vs held-out human, at the ANN's x, just below the red line if the ANN
+    mean is above it, else just above it.
+    annotate_shuffle: also draw black symbols for ANN vs shuffled human (all resample x
+    shuffle pairs), at the ANN's x just under the grey band.
+    Bottom y-axes are zoomed to the content: limits cover the ANN intervals, both lines,
+    the band and all symbols, plus a 5% margin of the range on each side.
+    """
+    from matplotlib.patches import ConnectionPatch
+    from matplotlib.ticker import MaxNLocator
+
+    n_maps = len(data)
+    sh_pca = data[0].dims_map.split_half_pca_results
+    n_bs, n_conds, n_met, n_comps = sh_pca['proj_model_var'].shape
+
+    # unpack results: humans come from the first map (all maps share the same human split)
+    proj_human_var = sh_pca['proj_diff_human_var']                # (cond, met, comp)
+    proj_scrm_var = sh_pca['proj_scrm_human_var']                 # (bs, cond, met, comp)
+    proj_model_var = np.full((n_maps, n_bs, n_conds, n_met, n_comps), np.nan)
+    for i in range(n_maps):
+        model_var = data[i].dims_map.split_half_pca_results['proj_model_var']
+        proj_model_var[i, :, :, :model_var.shape[2]] = model_var  # AlexNet/ResNet18 have no RT
+
+    colors = plt.cm.get_cmap('Set1', 8)
+    model_labels = ['RTNet', 'AlexNet', 'ResNet18']
+    met_labels = ['Accuracy', 'Confidence', 'RT']
+    conds_labels = ['accuracy_focus', 'speed_focus'] if n_conds > 1 else ['']
+    margin = 0.05  # y margin, fraction of the y range, on each side
+
+    def set_ylim(axis, lo, hi):
+        axis.set_ylim(lo, hi)
+        ticks = MaxNLocator(5, steps=[1, 2, 2.5, 5, 10]).tick_values(lo, hi)
+        axis.set_yticks([t for t in ticks if lo <= t <= hi])
+
+    def fit_ylim(axis, symbols, data_lo, data_hi):
+        # symbols sit a fixed number of points from their anchor, so their extent in data
+        # units depends on the limits: iterate to the fixed point where every symbol, the
+        # data range and a `margin` fraction of the range on each side fit
+        fig = axis.figure
+        fig.canvas.draw()
+        renderer = fig.canvas.get_renderer()
+        ax_h = axis.get_window_extent(renderer).height
+        ext = []  # (anchor y, px above anchor, px below anchor)
+        for sym in symbols:
+            bb = sym.get_window_extent(renderer)
+            anchor_px = axis.transData.transform(sym.xy)[1]
+            ext.append((sym.xy[1], max(bb.y1 - anchor_px, 0), max(anchor_px - bb.y0, 0)))
+        lo, hi = data_lo, data_hi
+        for _ in range(50):
+            per_px = (hi - lo) / ax_h
+            need_hi = max([data_hi] + [y + up * per_px for y, up, _ in ext])
+            need_lo = min([data_lo] + [y - dn * per_px for y, _, dn in ext])
+            pad = margin * (hi - lo)
+            lo, hi = need_lo - pad, need_hi + pad
+        set_ylim(axis, lo, hi)
+
+    sym_kw = dict(textcoords='offset points', fontsize=8, ha='center', annotation_clip=False, **_BOLD)
+
+    for cond in range(n_conds):
+        fig, ax = plt.subplots(2, n_met, figsize=(6, 4),
+                               gridspec_kw={'height_ratios': [1, 0.75]})
+        print("=======================================")
+        print(f"PCA summary: {name} {conds_labels[cond]}")
+        print("=======================================")
+        bot_info = []  # per metric: (held-out total, shuffled mean, symbols), for the post-layout fit
+
+        top_curves = []  # per metric: (x, cumulative variance, label variants, colour)
+        for met in range(n_met):
+            avail = [i for i in range(n_maps) if not np.all(np.isnan(proj_model_var[i, :, cond, met]))]
+
+            # --- top: cumulative explained variance (mean over resamples / shuffles)
+            top = ax[0, met]
+            # (variance, colour, label variants: one line or two)
+            lines = [(proj_human_var[cond, met], colors(0), ['Held-out human', 'Held-out\nhuman'])]
+            lines += [(proj_model_var[i, :, cond, met].mean(axis=0), colors(i + 1), [model_labels[i]]) for i in avail]
+            lines += [(proj_scrm_var[:, cond, met].mean(axis=0), 'grey', ['Shuffled human', 'Shuffled\nhuman'])]
+            top_curves.append([(np.arange(1, n_comps + 1), np.cumsum(var), variants, color)
+                               for var, color, variants in lines])
+            zorder = np.arange(len(lines))[::-1]
+            for k, (var, color, _) in enumerate(lines):
+                top.plot(range(1, n_comps + 1), np.cumsum(var), color=color,
+                         lw=2.5, alpha=0.75, zorder=zorder[k], solid_capstyle='butt')
+            top.set_ylim(bottom=0)
+            top.axvline(n_comps, color='grey', linestyle='--', lw=1.5, zorder=0)
+            top.set_xlim(0.5, n_comps + 0.3)
+            top.set_xticks(range(1, n_comps + 1))
+            top.set_xticklabels(range(1, n_comps + 1), fontsize=7)
+            top.get_xticklabels()[-1].set(**_BOLD)
+            top.get_xticklabels()[-1].set_fontsize(9)
+            top.tick_params(axis='y', labelsize=7)
+            top.set_xlabel('PCA components', fontsize=8, **_BOLD)
+            top.set_ylabel('Cumulative Explained Variance', fontsize=7, **_BOLD)
+            top.set_title(met_labels[met], fontsize=13, **_BOLD)
+            top.spines['top'].set_visible(False)
+            top.spines['right'].set_visible(False)
+
+            # --- bottom: total explained variance
+            bot = ax[1, met]
+            human_total = proj_human_var[cond, met].sum()
+            scrm_total = proj_scrm_var[:, cond, met].sum(axis=-1)
+            model_total = proj_model_var[:, :, cond, met].sum(axis=-1)  # (map, bs)
+            # ANNs: tick = mean, line = 2.5-97.5th percentiles over instance resamples
+            box_labels = [model_labels[i] for i in avail]
+            box_colors = [colors(i + 1) for i in avail]
+            dx = 0.45  # spacing between intervals
+            box_x = [k * dx for k in range(len(avail))]
+            ann_x = dict(zip(avail, box_x))
+            interval_ends = []
+            for x_pos, i, color in zip(box_x, avail, box_colors):
+                lo, hi = np.percentile(model_total[i], [2.5, 97.5])
+                bot.plot([x_pos, x_pos], [lo, hi], color=color, lw=2.5, solid_capstyle='butt')
+                # '_' marker: fixed physical width (pt) in every panel
+                bot.plot(x_pos, np.mean(model_total[i]), '_', color=color, markersize=8, markeredgewidth=1.25)
+                interval_ends += [lo, hi]
+            # held-out human: red line; shuffled human: grey line at the mean + 95% band
+            scrm_mean = np.mean(scrm_total)
+            scrm_lo, scrm_hi = np.percentile(scrm_total, [2.5, 97.5])
+            bot.axhspan(scrm_lo, scrm_hi, color='grey', alpha=0.25, lw=0, zorder=0)
+            bot.axhline(scrm_mean, color='grey', lw=1.5, zorder=0)
+            bot.axhline(human_total, color=colors(0), lw=1.5, zorder=0)
+            symbols = []
+
+            # ANN vs held-out human: red symbol on the far side of the red line from the ANN mean
+            for i in avail:
+                diff = model_total[i] - human_total
+                p_val = 2 * min(np.mean(diff >= 0), np.mean(diff <= 0))
+                ci_lower, ci_upper = np.percentile(diff, [2.5, 97.5])
+                above = np.mean(model_total[i]) > human_total
+                symbols.append(bot.annotate(_pval_symbol(p_val), (ann_x[i], human_total),
+                                            xytext=(0, -2 if above else 2), va='top' if above else 'bottom',
+                                            color=colors(0), **sym_kw))
+                print(f"Metric: {met_labels[met]}, Map: {model_labels[i]} vs. held-out human, "
+                      f"p-value: {_format_pval_print(p_val, 3)}")
+                print(f"  diff CI: [{ci_lower:.3f}, {ci_upper:.3f}]")
+                print(f"  Human: {human_total:.5f}")
+                print(f"  Mean: {np.nanmean(model_total[i]):.5f}, Std: {np.nanstd(model_total[i]):.5f}")
+
+            # held-out human and each ANN vs shuffled human (all resample x shuffle pairs),
+            # as in plot_pca_total_variance_comparison; with annotate_shuffle, black ANN
+            # symbols just under the grey band
+            vs_shuffle = [('Held-out human', np.atleast_1d(human_total), None)]
+            vs_shuffle += [(model_labels[i], model_total[i], ann_x[i]) for i in avail]
+            for label, total, x_pos in vs_shuffle:
+                diff = (total[:, None] - scrm_total[None, :]).ravel()
+                p_val = 2 * min(np.mean(diff >= 0), np.mean(diff <= 0))
+                ci_lower, ci_upper = np.percentile(diff, [2.5, 97.5])
+                if annotate_shuffle and x_pos is not None:
+                    symbols.append(bot.annotate(_pval_symbol(p_val), (x_pos, scrm_lo), xytext=(0, -2),
+                                                va='top', color='black', **sym_kw))
+                print(f"Metric: {met_labels[met]}, Map: {label} vs. shuffled human, "
+                      f"p-value: {_format_pval_print(p_val, 6)}")
+                print(f"  diff CI: [{ci_lower:.3f}, {ci_upper:.3f}]")
+            for sym in symbols:
+                sym.set_in_layout(False)
+
+            # y-axis zoomed to the intervals / lines / band (provisional: widened after layout
+            # to fit the symbols, see fit_ylim)
+            data_lo = min(min(interval_ends), human_total, scrm_lo)
+            data_hi = max(max(interval_ends), human_total, scrm_hi)
+            set_ylim(bot, data_lo, data_hi)
+            print(f"Metric: {met_labels[met]}, Shuffled human: "
+                  f"Mean: {np.nanmean(scrm_total):.5f}, Std: {np.nanstd(scrm_total):.5f}")
+
+            bot.set_xlim(box_x[0] - 0.3, box_x[-1] + 0.3)
+            bot.set_xticks(box_x)
+            bot.set_xticklabels(box_labels, rotation=45, ha='right', rotation_mode='anchor',
+                                fontsize=8, **_BOLD)
+            for tick, color in zip(bot.get_xticklabels(), box_colors):
+                tick.set_color(color)
+            bot.tick_params(axis='x', length=0)
+            bot.tick_params(axis='y', labelsize=7)
+            bot.set_ylabel('Total explained variance', fontsize=7, **_BOLD)
+            bot.spines['top'].set_visible(False)
+            bot.spines['right'].set_visible(False)
+            bot.spines['bottom'].set_visible(False)
+            bot_info.append((human_total, scrm_mean, symbols, data_lo, data_hi))
+
+        # fit the bottom y-limits to the symbols, then lay out again (tick labels may have
+        # changed) and refit to the final panel heights
+        for _ in range(2):
+            plt.tight_layout(h_pad=1, w_pad=2)
+            fig.subplots_adjust(right=0.98)
+            for met in range(n_met):
+                _, _, symbols, data_lo, data_hi = bot_info[met]
+                fit_ylim(ax[1, met], symbols, data_lo, data_hi)
+
+        for met in range(n_met):
+            top, bot = ax[0, met], ax[1, met]
+            # top: line labels inside the axes, rotated along their own lines; raise the
+            # y-limit (then shrink the font) if they do not fit. Bottom row: no line labels.
+            for fontsize in [7, 7, 7, 7, 6.5, 6.5, 6.5]:
+                lo, hi = top.get_ylim()
+                dash_pts = _line_points(top, [n_comps, n_comps], [lo, hi])
+                labels = _label_curves_inside(top, top_curves[met], dash_pts, fontsize=fontsize)
+                if labels is not None:
+                    break
+                top.set_ylim(lo, hi + 0.08 * (hi - lo))
+            for lab in labels or []:
+                lab.set_in_layout(False)
+            arrow = ConnectionPatch(
+                xyA=(n_comps, -0.2), coordsA=top.get_xaxis_transform(),
+                # end at the bottom panel's right edge
+                xyB=(1.0, 0.5), coordsB=bot.transAxes,
+                arrowstyle='-|>', mutation_scale=10, linestyle=(0, (3, 2)),
+                color='grey', lw=1.5,
+            )
+            fig.add_artist(arrow)
+
+        suffix = f'_{conds_labels[cond]}' if conds_labels[cond] else ''
+        _save_pdf(path / f'pca_summary_{name}{suffix}.pdf')
+
+
 def plot_within_metric_prediction_raw(data, name, path):
     n_maps = len(data) + 1
     n_boots, n_metrics, n_subjs = data[0].get_pred_results('subj', 'avg', True).mat.shape

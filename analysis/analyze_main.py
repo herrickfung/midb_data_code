@@ -102,6 +102,7 @@ def graph(all_data, path):
         # plotting.plot_pca_cumulative_evidence_lineplot(data, expt, path)
         # plotting.plot_pca_total_variance_comparison(data, expt, path)
         # plotting.plot_pca_total_variance_comparison_split_graph(data, expt, path)
+        plotting.plot_pca_summary(data, expt, path, annotate_shuffle=True)
 
 
 def main():
