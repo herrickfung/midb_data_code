@@ -2888,8 +2888,8 @@ def plot_corr_within_metric_consistency_untrained(standard_data, untrained_data,
                 _annotate_bracket(met_idx * group_spacing + i * 0.8, met_idx * group_spacing + j * 0.8, y_max,
                                    _format_pval(p_val), alpha=alpha, fontsize=9, xytext=(0, 3))
 
-                # one-sided: Human-Model vs 0
-                t_stat0, p_val0 = stats.ttest_1samp(sub_data[j], 0, alternative='greater', nan_policy='omit')
+                # two-sided: Human-Model vs 0
+                t_stat0, p_val0 = stats.ttest_1samp(sub_data[j], 0, nan_policy='omit')
                 x_pos0 = (met_idx * group_spacing + j * 0.8) + 0.15
                 star, star_alpha = _stars_for_pval(p_val0)
                 star_y = np.nanmin(untr_r[j, met_idx, :]) - 0.06 * data_range
@@ -3018,8 +3018,8 @@ def plot_corr_across_metric_consistency_untrained(standard_data, untrained_data,
                 _annotate_bracket(plot_x_pos[0], plot_x_pos[1], y_max, _format_pval(p_val),
                                    alpha=alpha, fontsize=9, xytext=(0, 3))
 
-                # one-sided: Human-Model vs 0
-                t_stat0, p_val0 = stats.ttest_1samp(sub_data[j], 0, alternative='greater', nan_policy='omit')
+                # two-sided: Human-Model vs 0
+                t_stat0, p_val0 = stats.ttest_1samp(sub_data[j], 0, nan_policy='omit')
                 x_pos0 = pair_idx * group_spacing + j * 0.8 + 0.15
                 star, star_alpha = _stars_for_pval(p_val0)
                 star_y = np.nanmin(untr_r[j, pair_idx, :]) - 0.06 * data_range
